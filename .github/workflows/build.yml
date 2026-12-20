@@ -3,6 +3,8 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -13,8 +15,8 @@ jobs:
           dotnet-version: 8.0.x
       - name: Build
         run: dotnet build WebDavPlayer.csproj -c Release -o out
-      - uses: actions/upload-artifact@v4
+      - uses: softprops/action-gh-release@v2
         with:
-          name: WebDavPlayer
-          path: out/WebDavPlayer.exe
-          
+          tag_name: v1.${{ github.run_number }}
+          name: WebDavPlayer v1.${{ github.run_number }}
+          files: out/WebDavPlayer.exe
