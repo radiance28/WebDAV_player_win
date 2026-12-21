@@ -59,7 +59,7 @@ namespace WebDavPlayer
     class Cfg
     {
         public string Url = "http://urbankz.ddns.net:1000";
-        public string User = "", Pass = "", Player = "", LastPath = "";
+        public string User = "", Pass = "", Player = "", LastPath = "", Sort = "0a", ViewMode = "d";
         public bool Saved;
 
         static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "WebDavPlayer"); } }
@@ -76,6 +76,8 @@ namespace WebDavPlayer
                     var t = Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(FilePath), null, DataProtectionScope.CurrentUser));
                     var l = t.Split('\n');
                     c.Url = G(l, 0); c.User = G(l, 1); c.Pass = G(l, 2); c.Player = G(l, 3); c.LastPath = G(l, 4);
+                    if (G(l, 5).Length == 2) c.Sort = G(l, 5);
+                    if (G(l, 6) == "t") c.ViewMode = "t";
                     c.Saved = c.Url.Length > 0;
                 }
             }
@@ -87,7 +89,7 @@ namespace WebDavPlayer
         public void Save()
         {
             Directory.CreateDirectory(Dir);
-            var t = string.Join("\n", new[] { Url, User, Pass, Player, LastPath });
+            var t = string.Join("\n", new[] { Url, User, Pass, Player, LastPath, Sort, ViewMode });
             File.WriteAllBytes(FilePath, ProtectedData.Protect(Encoding.UTF8.GetBytes(t), null, DataProtectionScope.CurrentUser));
             Saved = true;
         }
@@ -100,6 +102,9 @@ namespace WebDavPlayer
         public bool IsDir;
         public long Size;
         public DateTime? Modified;
+        public int Kind, ThumbIdx = -1, QueuedGen = -1;
+        public bool Thumbable;
+        public ListViewItem LI;
     }
 
     class Dav
@@ -369,6 +374,7 @@ namespace WebDavPlayer
     {
         [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] static extern int StrCmpLogicalW(string a, string b);
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string ids);
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, IntPtr l);
 
         static readonly Comparer<string> NatCmp = Comparer<string>.Create((a, b) => StrCmpLogicalW(a, b));
         static readonly HashSet<string> Media = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -376,14 +382,27 @@ namespace WebDavPlayer
             ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".mts",
             ".vob", ".3gp", ".ogv", ".divx", ".rmvb", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav", ".opus", ".wma"
         };
+        static readonly HashSet<string> Audio = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav", ".opus", ".wma"
+        };
 
         readonly Cfg cfg = Cfg.Load();
         Dav dav; Proxy proxy; string cur = "/"; int nav; bool closePending;
         readonly ListView lv = new ListView();
         readonly TextBox pathBox = new TextBox();
-        readonly Button btnUp = new Button(), btnRef = new Button(), btnSet = new Button();
+        readonly Button btnUp = new Button(), btnRef = new Button(), btnSet = new Button(), btnView = new Button();
         readonly Label status = new Label();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 2000 };
+        readonly ImageList il = new ImageList { ColorDepth = ColorDepth.Depth32Bit };
+        readonly ImageList ilBig = new ImageList { ColorDepth = ColorDepth.Depth32Bit };
+        readonly SemaphoreSlim sem = new SemaphoreSlim(3);
+        Bitmap[] big;
+        List<Item> curItems;
+        int sortCol, thumbGen;
+        bool sortAsc, thumbs;
+        string ffmpeg;
+        static readonly string ThumbDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WebDavPlayer", "thumbs");
 
         public MainForm()
         {
@@ -394,17 +413,25 @@ namespace WebDavPlayer
             ClientSize = new Size(820, 560);
             MinimumSize = new Size(480, 320);
             StartPosition = FormStartPosition.CenterScreen;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            sortCol = Math.Min(2, Math.Max(0, cfg.Sort[0] - (char)48)); sortAsc = cfg.Sort[1] == (char)97; thumbs = cfg.ViewMode == "t";
+            ffmpeg = FindFfmpeg();
+            Task.Run(() => TrimCache());
 
-            var il = new ImageList { ImageSize = new Size(Dpi.S(16), Dpi.S(16)), ColorDepth = ColorDepth.Depth32Bit };
-            il.Images.Add(Ico(0)); il.Images.Add(Ico(1)); il.Images.Add(Ico(2));
+            il.ImageSize = new Size(Dpi.S(16), Dpi.S(16));
+            ilBig.ImageSize = new Size(Dpi.S(160), Dpi.S(90));
+            for (int k = 0; k < 3; k++) il.Images.Add(Ico(k, Dpi.S(16)));
+            big = new[] { BigIco(0), BigIco(1), BigIco(2) };
+            foreach (var b in big) ilBig.Images.Add(b);
 
             lv.Dock = DockStyle.Fill; lv.Margin = new Padding(0);
-            lv.View = View.Details; lv.FullRowSelect = true; lv.HideSelection = false; lv.MultiSelect = false;
+            lv.View = thumbs ? View.LargeIcon : View.Details; lv.LargeImageList = ilBig; lv.ShowItemToolTips = true; lv.FullRowSelect = true; lv.HideSelection = false; lv.MultiSelect = false;
             lv.SmallImageList = il; lv.BorderStyle = BorderStyle.None;
             lv.Columns.Add("Имя", Dpi.S(470));
             lv.Columns.Add("Размер", Dpi.S(90), HorizontalAlignment.Right);
             lv.Columns.Add("Изменён", Dpi.S(140));
-            lv.HandleCreated += (s, e) => SetWindowTheme(lv.Handle, "explorer", null);
+            lv.HandleCreated += (s, e) => { SetWindowTheme(lv.Handle, "explorer", null); Spacing(); };
+            lv.ColumnClick += (s, e) => SetSort(e.Column);
             lv.ItemActivate += (s, e) => OpenSelected(false);
             lv.KeyDown += (s, e) =>
             {
@@ -414,10 +441,15 @@ namespace WebDavPlayer
             var cm = new ContextMenuStrip();
             cm.Items.Add("Открыть в плеере", null, (s, e) => OpenSelected(true));
             cm.Items.Add("Обновить", null, (s, e) => { var _ = Navigate(cur); });
+            cm.Items.Add(new ToolStripSeparator());
+            cm.Items.Add("Сортировать по имени", null, (s, e) => SetSort(0));
+            cm.Items.Add("Сортировать по размеру", null, (s, e) => SetSort(1));
+            cm.Items.Add("Сортировать по дате", null, (s, e) => SetSort(2));
             cm.Opening += (s, e) => cm.Items[0].Enabled = lv.SelectedItems.Count > 0 && !((Item)lv.SelectedItems[0].Tag).IsDir;
             lv.ContextMenuStrip = cm;
 
-            Style(btnUp, "↑"); Style(btnRef, "↻"); Style(btnSet, "⚙");
+            Style(btnUp, "↑"); Style(btnRef, "↻"); Style(btnSet, "⚙"); Style(btnView, thumbs ? "☰" : "▦");
+            btnView.Click += (s, e) => SetView(!thumbs);
             btnUp.Click += async (s, e) => await Up();
             btnRef.Click += async (s, e) => await Navigate(cur);
             btnSet.Click += async (s, e) => await Settings(false);
@@ -425,14 +457,15 @@ namespace WebDavPlayer
             pathBox.ReadOnly = true; pathBox.Anchor = AnchorStyles.Left | AnchorStyles.Right; pathBox.Margin = new Padding(4, 0, 4, 0);
             pathBox.BackColor = SystemColors.Window;
 
-            var top = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, Margin = new Padding(0) };
+            var top = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 1, Margin = new Padding(0) };
             top.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 44));
             top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             top.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 44));
             top.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 44));
+            top.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 44));
             top.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             top.Controls.Add(btnUp, 0, 0); top.Controls.Add(pathBox, 1, 0);
-            top.Controls.Add(btnRef, 2, 0); top.Controls.Add(btnSet, 3, 0);
+            top.Controls.Add(btnView, 2, 0); top.Controls.Add(btnRef, 3, 0); top.Controls.Add(btnSet, 4, 0);
 
             status.Dock = DockStyle.Fill; status.TextAlign = ContentAlignment.MiddleLeft;
             status.Padding = new Padding(6, 0, 0, 0); status.ForeColor = Color.DimGray; status.Margin = new Padding(0);
@@ -466,9 +499,8 @@ namespace WebDavPlayer
             b.Font = new Font("Segoe UI Symbol", 11f);
         }
 
-        static Bitmap Ico(int k)
+        static Bitmap Ico(int k, int n)
         {
-            int n = Dpi.S(16);
             var b = new Bitmap(n, n);
             using (var g = Graphics.FromImage(b))
             {
@@ -588,21 +620,61 @@ namespace WebDavPlayer
             catch (Exception ex) { if (my == nav) SetStatus("Ошибка: " + Describe(ex)); }
         }
 
+        static Bitmap BigIco(int k)
+        {
+            int w = Dpi.S(160), h = Dpi.S(90), n = Dpi.S(48);
+            var bm = new Bitmap(w, h);
+            using (var g = Graphics.FromImage(bm))
+            using (var ic = Ico(k, n))
+                g.DrawImage(ic, (w - n) / 2, (h - n) / 2, n, n);
+            return bm;
+        }
+
         void Fill(string path, List<Item> items, string select)
         {
             cur = path; cfg.LastPath = path;
             try { cfg.Save(); } catch { }
             pathBox.Text = path;
             btnUp.Enabled = path.TrimEnd('/') != dav.Root.TrimEnd('/');
-            var sorted = items.OrderByDescending(i => i.IsDir).ThenBy(i => i.Name, NatCmp).ToList();
+            foreach (var i in items)
+            {
+                var ext = Path.GetExtension(i.Name);
+                i.Kind = i.IsDir ? 0 : (Media.Contains(ext) ? 2 : 1);
+                i.Thumbable = !i.IsDir && Media.Contains(ext) && !Audio.Contains(ext);
+            }
+            curItems = items;
+            thumbGen++;
+            lv.Items.Clear();
+            ilBig.Images.Clear();
+            foreach (var b in big) ilBig.Images.Add(b);
+            Render(select);
+        }
+
+        IEnumerable<Item> Sorted(List<Item> items)
+        {
+            var q = items.OrderByDescending(i => i.IsDir);
+            if (sortCol == 1)
+                return (sortAsc ? q.ThenBy(i => i.Size) : q.ThenByDescending(i => i.Size)).ThenBy(i => i.Name, NatCmp);
+            if (sortCol == 2)
+                return (sortAsc ? q.ThenBy(i => i.Modified ?? DateTime.MinValue) : q.ThenByDescending(i => i.Modified ?? DateTime.MinValue)).ThenBy(i => i.Name, NatCmp);
+            return sortAsc ? q.ThenBy(i => i.Name, NatCmp) : q.ThenByDescending(i => i.Name, NatCmp);
+        }
+
+        int IconIdx(Item i) { return thumbs && i.ThumbIdx >= 0 ? i.ThumbIdx : i.Kind; }
+        void ApplyIcon(Item i) { if (i.LI != null) i.LI.ImageIndex = IconIdx(i); }
+
+        void Render(string select)
+        {
+            var sorted = Sorted(curItems).ToList();
             lv.BeginUpdate();
             lv.Items.Clear();
             foreach (var i in sorted)
             {
-                var li = new ListViewItem(i.Name, i.IsDir ? 0 : (Media.Contains(Path.GetExtension(i.Name)) ? 2 : 1));
+                var li = new ListViewItem(i.Name, IconIdx(i));
                 li.SubItems.Add(i.IsDir ? "" : Fmt(i.Size));
                 li.SubItems.Add(i.Modified.HasValue ? i.Modified.Value.ToString("dd.MM.yyyy HH:mm") : "");
                 li.Tag = i;
+                i.LI = li;
                 lv.Items.Add(li);
             }
             lv.EndUpdate();
@@ -611,7 +683,149 @@ namespace WebDavPlayer
             if (sel == null && lv.Items.Count > 0) sel = lv.Items[0];
             if (sel != null) { sel.Selected = true; sel.Focused = true; sel.EnsureVisible(); }
             lv.Focus();
+            UpdateHeaders();
             SetStatus(sorted.Count(i => i.IsDir) + " папок, " + sorted.Count(i => !i.IsDir) + " файлов");
+            StartThumbs();
+        }
+
+        void UpdateHeaders()
+        {
+            string[] n = { "Имя", "Размер", "Изменён" };
+            for (int i = 0; i < 3; i++) lv.Columns[i].Text = n[i] + (i == sortCol ? (sortAsc ? "  ▲" : "  ▼") : "");
+        }
+
+        void SetSort(int col)
+        {
+            if (curItems == null) return;
+            if (col == sortCol) sortAsc = !sortAsc; else { sortCol = col; sortAsc = col == 0; }
+            cfg.Sort = sortCol + (sortAsc ? "a" : "d");
+            try { cfg.Save(); } catch { }
+            Render(lv.SelectedItems.Count > 0 ? ((Item)lv.SelectedItems[0].Tag).Name : null);
+        }
+
+        void Spacing()
+        {
+            if (!lv.IsHandleCreated) return;
+            int cx = Dpi.S(160) + Dpi.S(24), cy = Dpi.S(90) + Dpi.S(54);
+            SendMessage(lv.Handle, 0x1035, IntPtr.Zero, (IntPtr)((cy << 16) | (cx & 0xFFFF)));
+        }
+
+        void SetView(bool t)
+        {
+            thumbs = t; cfg.ViewMode = t ? "t" : "d";
+            try { cfg.Save(); } catch { }
+            btnView.Text = t ? "☰" : "▦";
+            lv.View = t ? View.LargeIcon : View.Details;
+            Spacing();
+            if (curItems != null) foreach (var i in curItems) ApplyIcon(i);
+            if (t && ffmpeg == null) SetStatus("Для миниатюр нужен ffmpeg.exe: положите рядом с программой или установите: winget install Gyan.FFmpeg");
+            StartThumbs();
+            lv.Focus();
+        }
+
+        // кэш миниатюр: при старте удаляем самые старые, если больше 200 МБ
+        static void TrimCache()
+        {
+            try
+            {
+                if (!Directory.Exists(ThumbDir)) return;
+                var files = new DirectoryInfo(ThumbDir).GetFiles("*.jpg").OrderBy(f => f.LastWriteTimeUtc).ToList();
+                long total = files.Sum(f => f.Length);
+                if (total <= 200L * 1024 * 1024) return;
+                foreach (var f in files)
+                {
+                    if (total <= 150L * 1024 * 1024) break;
+                    try { total -= f.Length; f.Delete(); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        // ---------- миниатюры (через ffmpeg, читает только нужные куски файла) ----------
+        static string FindFfmpeg()
+        {
+            try
+            {
+                var l = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe");
+                if (File.Exists(l)) return l;
+            }
+            catch { }
+            foreach (var d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+            {
+                try { var f = Path.Combine(d.Trim().Trim('"'), "ffmpeg.exe"); if (File.Exists(f)) return f; } catch { }
+            }
+            return null;
+        }
+
+        void StartThumbs()
+        {
+            if (!thumbs || ffmpeg == null || proxy == null || curItems == null) return;
+            int gen = thumbGen;
+            foreach (var it in lv.Items.Cast<ListViewItem>().Select(x => (Item)x.Tag).ToList())
+            {
+                if (!it.Thumbable || it.ThumbIdx >= 0 || it.QueuedGen == gen) continue;
+                it.QueuedGen = gen;
+                var item = it; var url = proxy.UrlFor(it.Full);
+                Task.Run(() => LoadThumb(item, url, gen));
+            }
+        }
+
+        string ThumbKey(Item it, int w)
+        {
+            using (var sha = SHA1.Create())
+                return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(
+                    dav.Origin + it.Full + "|" + it.Size + "|" + (it.Modified.HasValue ? it.Modified.Value.Ticks : 0) + "|" + w))).Replace("-", "");
+        }
+
+        async Task LoadThumb(Item it, string url, int gen)
+        {
+            await sem.WaitAsync();
+            try
+            {
+                if (gen != thumbGen) return;
+                int W = Dpi.S(160), H = Dpi.S(90);
+                var file = Path.Combine(ThumbDir, ThumbKey(it, W) + ".jpg");
+                byte[] data = null;
+                if (File.Exists(file)) data = File.ReadAllBytes(file);
+                else
+                {
+                    data = RunFfmpeg(url, W, H, 10);
+                    if (data == null || data.Length == 0) data = RunFfmpeg(url, W, H, 0);
+                    if (data != null && data.Length > 0)
+                    {
+                        try { Directory.CreateDirectory(ThumbDir); File.WriteAllBytes(file, data); } catch { }
+                    }
+                }
+                if (data == null || data.Length == 0 || gen != thumbGen) return;
+                Bitmap img;
+                using (var ms = new MemoryStream(data))
+                using (var im = Image.FromStream(ms)) img = new Bitmap(im);
+                BeginInvoke((Action)(() =>
+                {
+                    if (gen != thumbGen) { img.Dispose(); return; }
+                    it.ThumbIdx = ilBig.Images.Count;
+                    ilBig.Images.Add(img);
+                    img.Dispose();
+                    ApplyIcon(it);
+                }));
+            }
+            catch { }
+            finally { sem.Release(); }
+        }
+
+        byte[] RunFfmpeg(string url, int w, int h, int ss)
+        {
+            var args = "-hide_banner -loglevel error " + (ss > 0 ? "-ss " + ss + " " : "") + "-i \"" + url + "\" -an -sn -frames:v 1 -vf \"scale=" +
+                       w + ":" + h + ":force_original_aspect_ratio=decrease,pad=" + w + ":" + h + ":(ow-iw)/2:(oh-ih)/2,format=yuvj420p\" -f image2pipe -c:v mjpeg -q:v 4 -";
+            var psi = new ProcessStartInfo(ffmpeg, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+            using (var p = Process.Start(psi))
+            {
+                var ms = new MemoryStream();
+                var rd = p.StandardOutput.BaseStream.CopyToAsync(ms);
+                if (!rd.Wait(25000)) { try { p.Kill(); } catch { } return null; }
+                p.WaitForExit(2000);
+                return ms.ToArray();
+            }
         }
 
         async Task Up()
